@@ -1,0 +1,14 @@
+# Local Claude Code / agent tooling state (machine-specific paths live here)
+.claude/
+.clawhub/
+skills/
+lib/.agents/
+lib/.forge/
+lib/skills-lock.json
+
+# Safety net — the real DB lives in ~/.local/share/memoria, never in the repo
+*.db
+*.sqlite
+*.sqlite3
+
+.DS_Store
