@@ -2,6 +2,8 @@
 
 ![Memoria — a lone runner jacks into the memory vault](assets/banner.png)
 
+**Contents:** [Requirements](#requirements) · [Install](#install) · [Usage](#usage) · [Raycast hotkey](#raycast-hotkey-grab-an-arc-tab-from-anywhere) · [Limitations](#limitations) · [Privacy](#privacy) · [Layout](#layout)
+
 A 90s-OVA-cyberpunk link archive for your terminal — works from fish, zsh, or bash. Store URLs in a local SQLite
 database, organize them into folders and workspaces, and search them with an fzf-powered dashboard — so you can stop
 hoarding tabs in Arc.
