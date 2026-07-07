@@ -1,0 +1,88 @@
+#compdef m
+# zsh completion for memoria's `m`.
+# Install: put this file's directory on $fpath before `compinit`, e.g.
+#   fpath=(/path/to/memoria/completions $fpath)
+#   autoload -Uz compinit && compinit
+
+_m_db() {
+    local db
+    if [[ -n $XDG_DATA_HOME ]]; then
+        db=$XDG_DATA_HOME/memoria/memoria.db
+    else
+        db=$HOME/.local/share/memoria/memoria.db
+    fi
+    (( $+commands[sqlite3] )) || return
+    [[ -f $db ]] || return
+    command sqlite3 -batch -noheader "$db" "$1" 2>/dev/null
+}
+
+_m() {
+    local -a cmds
+    cmds=(
+        'add:store a link'
+        'grab:capture the active browser tab'
+        'dupe:find and purge duplicate links'
+        'tag:manage and browse tags'
+        'find:fuzzy search and open'
+        'recent:recently added links'
+        'dash:interactive dashboard'
+        'list:list items, folders or workspaces'
+        'folder:manage folders'
+        'workspace:manage workspaces'
+        'archive:soft delete an item'
+        'restore:restore an archived item'
+        'browser:set or show the browser'
+        'help:show help'
+    )
+
+    if (( CURRENT == 2 )); then
+        _describe -t commands 'm command' cmds
+        return
+    fi
+
+    local sub=${words[2]}
+    case $sub in
+        browser)
+            _values browser arc chrome firefox safari ;;
+        dupe|dupes|dup)
+            _values action scan ;;
+        list|ls)
+            _values target items folders workspaces --archived ;;
+        folder)
+            if (( CURRENT == 3 )); then
+                _values action new share unshare archive restore list
+            else
+                compadd -- ${(f)"$(_m_db 'SELECT name FROM folders WHERE archived_at IS NULL;')"}
+                compadd -- ${(f)"$(_m_db 'SELECT name FROM workspaces;')"}
+            fi ;;
+        workspace|ws)
+            if (( CURRENT == 3 )); then
+                _values action new use list
+            else
+                compadd -- ${(f)"$(_m_db 'SELECT name FROM workspaces;')"}
+            fi ;;
+        tag|tags)
+            if (( CURRENT == 3 )); then
+                _values action list search filter new rename archive
+            else
+                case ${words[3]} in
+                    filter|rename|archive)
+                        compadd -- ${(f)"$(_m_db 'SELECT name FROM tags WHERE archived_at IS NULL;')"} ;;
+                esac
+            fi ;;
+        add|grab)
+            case ${words[CURRENT-1]} in
+                -f|--folder)
+                    compadd -- ${(f)"$(_m_db 'SELECT name FROM folders WHERE archived_at IS NULL;')"}
+                    return ;;
+                -t|--title|-d|--desc|-g|--tag)
+                    return ;;
+            esac
+            local -a opts
+            opts=(-t --title -d --desc -g --tag -f --folder)
+            [[ $sub == add ]] && opts+=(-y --yes)
+            compadd -- $opts ;;
+    esac
+}
+
+_m "$@"

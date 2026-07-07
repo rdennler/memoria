@@ -2,28 +2,53 @@
 
 ![Memoria — a lone runner jacks into the memory vault](assets/banner.png)
 
-A 90s-OVA-cyberpunk link archive for fish. Store URLs in a local SQLite database, organize them into folders and
-workspaces, and search them with an fzf-powered dashboard — so you can stop hoarding tabs in Arc.
+A 90s-OVA-cyberpunk link archive for your terminal — works from fish, zsh, or bash. Store URLs in a local SQLite
+database, organize them into folders and workspaces, and search them with an fzf-powered dashboard — so you can stop
+hoarding tabs in Arc.
 
-Everything is local. No accounts, no sync, no network calls — just fish functions wrapping a SQLite file on your own
+Everything is local. No accounts, no sync, no network calls — just a shell command wrapping a SQLite file on your own
 disk.
 
 ## Requirements
 
-- [fish](https://fishshell.com) 3.4+
 - `sqlite3` (ships with macOS)
 - `fzf` (`brew install fzf`)
+- A shell — works from **fish, zsh, or bash** (see [Install](#install))
 - macOS for the browser-integration features (`m grab`, `m browser`) — see [Limitations](#limitations)
 
 ## Install
 
-Clone into your fish config:
+Clone the repo anywhere:
 
-```fish
+```sh
 git clone https://github.com/YOURNAME/memoria ~/.config/fish/memoria
 ```
 
-Then create `~/.config/fish/conf.d/memoria.fish` so every shell loads it:
+There are two ways to get the `m` command. They share the same SQLite database, so you can mix them freely.
+
+### zsh / bash (standalone executable)
+
+`bin/m` is a self-contained bash script with its own shebang, so it runs the same regardless of your login
+shell. Put it on your `PATH`:
+
+```sh
+ln -s ~/.config/fish/memoria/bin/m /usr/local/bin/m   # or any dir already on $PATH
+```
+
+Then load completions:
+
+```sh
+# zsh — in ~/.zshrc, before `compinit`
+fpath=(~/.config/fish/memoria/completions $fpath)
+autoload -Uz compinit && compinit
+
+# bash — in ~/.bashrc
+source ~/.config/fish/memoria/completions/m.bash
+```
+
+### fish (native functions)
+
+Create `~/.config/fish/conf.d/memoria.fish` so every shell loads it:
 
 ```fish
 set -g MEMORIA_ROOT $HOME/.config/fish/memoria
@@ -37,6 +62,9 @@ if test -d $MEMORIA_ROOT
     set -e __memoria_file
 end
 ```
+
+> If you install both, the fish function shadows the executable inside fish (harmless — identical behavior),
+> while zsh/bash use the executable.
 
 Open a new shell and run `m help`.
 
@@ -150,7 +178,7 @@ to allow your terminal to control the browser — approve it once and it sticks.
 
 A ready-made Raycast script command lives at `extras/memoria-grab.sh`, so you can grab the current Arc tab from anywhere
 without touching the terminal. Raycast only detects script commands with extensions like `.sh`, so it's a thin bash
-wrapper that locates fish and runs `m grab` through it.
+wrapper that calls the standalone `bin/m` executable directly (no fish required).
 
 1. Set your browser once: `m browser arc` (or `chrome` / `safari`).
 2. Make the script executable: `chmod +x ~/.config/fish/memoria/extras/memoria-grab.sh`.
@@ -162,15 +190,15 @@ wrapper that locates fish and runs `m grab` through it.
    granted your terminal — each app that drives the browser via AppleScript gets its own prompt.
 
 The script takes two optional arguments — folder and tag — typed inline in Raycast before hitting enter. Folders are
-created on the fly, so typing a new name just works. Because fish sources `conf.d/` for every shell, `fish -c 'm grab'`
-gets the `m` function with no extra setup, and the wrapper strips ANSI colors so the Raycast toast stays readable.
+created on the fly, so typing a new name just works. The wrapper resolves `bin/m` relative to its own location (falling
+back to `m` on `PATH`) and strips ANSI colors so the Raycast toast stays readable.
 
 If the toast says `already in your memory deck`, the tab was grabbed before — `m grab` never double-stores a URL.
 
 ## Limitations
 
 - **Browser features are macOS-only.** `m grab` uses AppleScript and `m browser` scans `/Applications` and opens links
-  with `open -a`. The core archive (`add`, `find`, `dash`, tags, folders, workspaces) is plain fish + sqlite3 + fzf and
+  with `open -a`. The core archive (`add`, `find`, `dash`, tags, folders, workspaces) is plain sqlite3 + fzf and
   should work anywhere those run, but only the macOS path is tested.
 - **Firefox can't be grabbed.** No AppleScript interface — `m grab` supports Arc, Chrome, and Safari. Firefox still
   works as a routing target for opening links.
@@ -180,8 +208,8 @@ If the toast says `already in your memory deck`, the tab was grabbed before — 
   same page with tracking params) count as different links.
 - **Single-user, single-machine.** One local SQLite file; no sync, no import/export commands. Back up or sync
   `~/.local/share/memoria/memoria.db` yourself if you need it elsewhere.
-- **fish-only.** The whole tool is fish functions; there's no bash/zsh port (the Raycast wrapper is bash only to satisfy
-  Raycast's script detection).
+- **Two implementations, one database.** `bin/m` (bash, used by zsh/bash) and the native fish functions are kept in
+  sync by hand and share the same SQLite file and schema. A change to one command must be mirrored in the other.
 
 ## Privacy
 
@@ -192,14 +220,18 @@ outside interaction is AppleScript asking your browser for the active tab's URL 
 
 ```
 memoria/
-├── m.fish              dispatcher and subcommands
+├── bin/m               standalone bash executable (zsh/bash — the whole engine in one file)
+├── m.fish              fish dispatcher and subcommands
 ├── lib/
 │   ├── theme.fish      90s OVA cyberpunk palette and output helpers
 │   ├── db.fish         sqlite wrapper, escaping, query builders
 │   ├── browser.fish    browser detection and URL opening
 │   └── ui.fish         themed fzf pickers and row formatting
-├── sql/schema.sql      idempotent schema, applied on first run
-├── completions/m.fish  tab completions
+├── sql/schema.sql      idempotent schema, applied on first run (shared by both implementations)
+├── completions/
+│   ├── m.fish          fish tab completions
+│   ├── m.bash          bash tab completions
+│   └── _m              zsh tab completions
 ├── extras/
 │   └── memoria-grab.sh    Raycast script command for hotkey grabbing
 ├── assets/banner.png   banner 
