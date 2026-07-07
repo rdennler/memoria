@@ -1,0 +1,965 @@
+#!/usr/bin/env bash
+# memoria :: cyberpunk link archive — shell-agnostic engine
+# Runs under its own bash shebang, so fish / zsh / bash all just call `m`.
+# Targets bash 3.2 (stock macOS) — no mapfile, no ${x,,}, no assoc arrays.
+
+# ── paths ────────────────────────────────────────────────────────────────
+# Resolve the real script location even through symlinks (BSD readlink safe).
+_src=$0
+while [ -h "$_src" ]; do
+    _dir=$(cd -P "$(dirname "$_src")" && pwd)
+    _src=$(readlink "$_src")
+    case "$_src" in
+        /*) ;;
+        *) _src="$_dir/$_src" ;;
+    esac
+done
+_SCRIPT_DIR=$(cd -P "$(dirname "$_src")" && pwd)
+MEMORIA_ROOT="${MEMORIA_ROOT:-$(cd "$_SCRIPT_DIR/.." && pwd)}"
+
+if [ -n "$XDG_DATA_HOME" ]; then
+    MEMORIA_DATA_DIR="$XDG_DATA_HOME/memoria"
+else
+    MEMORIA_DATA_DIR="$HOME/.local/share/memoria"
+fi
+MEMORIA_DB="$MEMORIA_DATA_DIR/memoria.db"
+
+TAB=$(printf '\t')
+US=$(printf '\037') # unit separator — DB row field delimiter (never collapses like tab)
+
+# ── theme ────────────────────────────────────────────────────────────────
+# 90s OVA cyberpunk palette — CRT phosphor, hazard chrome, neo-tokyo neon
+OFF=$'\033[0m'
+_fg() {
+    printf '\033[38;2;%d;%d;%dm' "$((16#${1:0:2}))" "$((16#${1:2:2}))" "$((16#${1:4:2}))"
+}
+_fgb() { printf '\033[1m'; _fg "$1"; }
+
+C_MAGENTA=$(_fg ff2e88); CB_MAGENTA=$(_fgb ff2e88) # hot magenta — title chrome, prompts
+C_BLUE=$(_fg 00b3f0);    CB_BLUE=$(_fgb 00b3f0)    # laser blue — folders, structure
+C_GREEN=$(_fg 00ff9c);   CB_GREEN=$(_fgb 00ff9c)   # phosphor green — titles, OK readouts
+C_AMBER=$(_fg ffb000);   CB_AMBER=$(_fgb ffb000)   # CRT amber — tags, system notices
+C_RED=$(_fg ff3f34);     CB_RED=$(_fgb ff3f34)     # hazard red — errors
+C_DIM=$(_fg 5f6a8f)                                # steel — metadata, rules
+
+_lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+_upper() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]'; }
+_trim() {
+    local s=$1
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+_banner() {
+    printf '\n%s' "$C_AMBER"
+    printf ' ◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤\n'
+    printf '%s  ╔╦╗╔═╗╔╦╗╔═╗╦═╗╦╔═╗\n' "$CB_MAGENTA"
+    printf '%s  ║║║║╣ ║║║║ ║╠╦╝║╠═╣\n' "$CB_BLUE"
+    printf '%s  ╩ ╩╚═╝╩ ╩╚═╝╩╚═╩╩ ╩\n' "$CB_GREEN"
+    printf '%s  メモリア :: NEO-TOKYO DATA VAULT :: A.D.2026\n' "$C_DIM"
+    printf '%s ◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤◢◤\n' "$C_AMBER"
+    printf '%s\n' "$OFF"
+}
+
+_ok()   { printf '%s [OK] %s%s%s\n'  "$CB_GREEN" "$OFF$C_GREEN" "$*" "$OFF"; }
+_info() { printf '%s [SYS] %s%s%s\n' "$CB_AMBER" "$OFF$C_DIM" "$*" "$OFF"; }
+_error(){ printf '%s [ERR] %s%s%s\n' "$CB_RED" "$OFF$C_RED" "$*" "$OFF" >&2; }
+
+_header() {
+    printf '%s ▓▒░ %s\n' "$CB_MAGENTA" "$(_upper "$*")"
+    printf '%s ══════════════════════════════════════════%s\n' "$C_BLUE" "$OFF"
+}
+
+_print_item_line() {
+    local id=$1 title=$2 url=$3 tag=$4 folder=$5 date=$6
+    if [ -z "$title" ]; then
+        title=$url
+        url=''
+    fi
+    printf ' %s%5s%s ' "$C_DIM" "$id" "$OFF"
+    printf '%s%s%s' "$CB_GREEN" "$title" "$OFF"
+    [ -n "$url" ]    && printf ' %s%s%s' "$C_DIM" "$url" "$OFF"
+    [ -n "$tag" ]    && printf ' %s#%s%s' "$C_AMBER" "$tag" "$OFF"
+    [ -n "$folder" ] && printf ' %s[%s]%s' "$C_BLUE" "$folder" "$OFF"
+    printf ' %s%s%s\n' "$C_DIM" "$date" "$OFF"
+}
+
+_print_tag_line() {
+    printf ' %s#%s%s %s(%s items)%s\n' "$CB_AMBER" "$1" "$OFF" "$C_DIM" "$2" "$OFF"
+}
+
+_help_line() {
+    printf '  %s%-48s%s%s%s%s\n' "$CB_MAGENTA" "$1" "$OFF" "$C_DIM" "$2" "$OFF"
+}
+
+# ── db ───────────────────────────────────────────────────────────────────
+_db_ensure() {
+    mkdir -p "$MEMORIA_DATA_DIR" || return 1
+    command sqlite3 "$MEMORIA_DB" <"$MEMORIA_ROOT/sql/schema.sql" >/dev/null || return 1
+}
+
+_db_query() { command sqlite3 -batch -noheader -separator "$US" "$MEMORIA_DB" "$1"; }
+
+_sql_escape() { printf '%s' "$1" | sed "s/'/''/g"; }
+
+_sql_text() {
+    if [ -z "$1" ]; then
+        printf 'NULL'
+    else
+        printf "'%s'" "$(_sql_escape "$1")"
+    fi
+}
+
+_config_get() { _db_query "SELECT value FROM config WHERE key = '$(_sql_escape "$1")';"; }
+_config_set() {
+    _db_query "INSERT INTO config (key, value) VALUES ('$(_sql_escape "$1")', '$(_sql_escape "$2")') ON CONFLICT(key) DO UPDATE SET value = excluded.value;"
+}
+
+_workspace_id_by_name() { _db_query "SELECT id FROM workspaces WHERE name = '$(_sql_escape "$1")';"; }
+
+_current_workspace_name() {
+    local name; name=$(_config_get current_workspace)
+    [ -z "$name" ] && name=Main
+    printf '%s' "$name"
+}
+
+_current_workspace_id() {
+    local id; id=$(_workspace_id_by_name "$(_current_workspace_name)")
+    [ -z "$id" ] && id=$(_db_query "SELECT id FROM workspaces ORDER BY id LIMIT 1;")
+    printf '%s' "$id"
+}
+
+_folder_id_by_name() { _db_query "SELECT id FROM folders WHERE name = '$(_sql_escape "$1")';"; }
+
+_folder_id_or_create() {
+    local e; e=$(_sql_escape "$1")
+    local ws_id=$2
+    local id; id=$(_db_query "SELECT id FROM folders WHERE name = '$e';")
+    if [ -z "$id" ]; then
+        [ -z "$ws_id" ] && ws_id=$(_current_workspace_id)
+        id=$(_db_query "INSERT INTO folders (name) VALUES ('$e'); SELECT last_insert_rowid();")
+        _db_query "INSERT OR IGNORE INTO workspace_folders (workspace_id, folder_id) VALUES ($ws_id, $id);"
+    fi
+    printf '%s' "$id"
+}
+
+_tag_register() {
+    local name; name=$(_trim "$1")
+    [ -z "$name" ] && return 0
+    _db_query "INSERT INTO tags (name) VALUES ('$(_sql_escape "$name")') ON CONFLICT(name) DO UPDATE SET archived_at = NULL;"
+}
+
+_tags_list() {
+    _db_query "SELECT t.name, (SELECT COUNT(*) FROM items i WHERE i.tag = t.name AND i.archived_at IS NULL) FROM tags t WHERE t.archived_at IS NULL ORDER BY lower(t.name);"
+}
+
+_tags_search() {
+    local e; e=$(_sql_escape "$1")
+    _db_query "SELECT t.name, (SELECT COUNT(*) FROM items i WHERE i.tag = t.name AND i.archived_at IS NULL) FROM tags t WHERE t.archived_at IS NULL AND lower(t.name) LIKE '%' || lower('$e') || '%' ORDER BY lower(t.name);"
+}
+
+_tag_active_id() { _db_query "SELECT id FROM tags WHERE name = '$(_sql_escape "$1")' AND archived_at IS NULL;"; }
+
+_items_by_tag_select() {
+    local e; e=$(_sql_escape "$1")
+    printf "SELECT i.id, COALESCE(i.title, ''), i.url, COALESCE(i.tag, ''), COALESCE(f.name, ''), substr(i.created_at, 1, 10) FROM items i LEFT JOIN folders f ON f.id = i.folder_id WHERE i.archived_at IS NULL AND i.tag = '%s' ORDER BY i.created_at DESC, i.id DESC;" "$e"
+}
+
+_url_active_count() { _db_query "SELECT COUNT(*) FROM items WHERE url = '$(_sql_escape "$1")' AND archived_at IS NULL;"; }
+
+_dupes_select() {
+    printf "SELECT i.id, COALESCE(i.title, ''), i.url, COALESCE(i.tag, ''), COALESCE(f.name, ''), substr(i.created_at, 1, 10) FROM items i LEFT JOIN folders f ON f.id = i.folder_id WHERE i.archived_at IS NULL AND i.url IN (SELECT url FROM items WHERE archived_at IS NULL GROUP BY url HAVING COUNT(*) > 1) ORDER BY i.url, i.id;"
+}
+
+_items_select() {
+    local order=$1 limit=$2
+    local ws; ws=$(_current_workspace_id)
+    local ord='i.created_at DESC, i.id DESC'
+    [ "$order" = alpha ] && ord="lower(COALESCE(NULLIF(i.title, ''), i.url)) ASC"
+    local lim=''
+    [ -n "$limit" ] && lim=" LIMIT $limit"
+    printf "SELECT i.id, COALESCE(i.title, ''), i.url, COALESCE(i.tag, ''), COALESCE(f.name, ''), substr(i.created_at, 1, 10) FROM items i LEFT JOIN folders f ON f.id = i.folder_id WHERE i.archived_at IS NULL AND (i.folder_id IS NULL OR (f.archived_at IS NULL AND f.id IN (SELECT folder_id FROM workspace_folders WHERE workspace_id = %s))) ORDER BY %s%s;" "$ws" "$ord" "$lim"
+}
+
+# ── browser ──────────────────────────────────────────────────────────────
+_browser_app() {
+    case "$1" in
+        arc) printf 'Arc' ;;
+        chrome) printf 'Google Chrome' ;;
+        firefox) printf 'Firefox' ;;
+        safari) printf 'Safari' ;;
+        *) return 1 ;;
+    esac
+}
+
+_browser_installed() {
+    local app; app=$(_browser_app "$1") || return 1
+    local dir
+    for dir in /Applications "$HOME/Applications" /System/Applications /System/Cryptexes/App/System/Applications; do
+        [ -d "$dir/$app.app" ] && return 0
+    done
+    return 1
+}
+
+_open_url() {
+    local url=$1 key app
+    key=$(_config_get browser)
+    if [ -n "$key" ] && _browser_installed "$key"; then
+        app=$(_browser_app "$key")
+        command open -a "$app" "$url"
+        _ok "jacking in :: $url ($app)"
+    else
+        command open "$url"
+        _ok "jacking in :: $url (system default)"
+    fi
+}
+
+_open_item() {
+    local url; url=$(_db_query "SELECT url FROM items WHERE id = $1;")
+    if [ -z "$url" ]; then
+        _error "no item with id $1"
+        return 1
+    fi
+    _open_url "$url"
+}
+
+_active_tab() {
+    local key; key=$(_config_get browser)
+    if [ -z "$key" ]; then
+        _error "no browser set — run 'm browser arc' first"
+        return 1
+    fi
+    if [ "$key" = firefox ]; then
+        _error "firefox has no AppleScript support — use 'm add <url>' instead"
+        return 1
+    fi
+    local url='' title=''
+    case "$key" in
+        arc)
+            url=$(command osascript -e 'tell application "Arc" to return URL of active tab of front window' 2>/dev/null)
+            title=$(command osascript -e 'tell application "Arc" to return title of active tab of front window' 2>/dev/null)
+            ;;
+        chrome)
+            url=$(command osascript -e 'tell application "Google Chrome" to return URL of active tab of front window' 2>/dev/null)
+            title=$(command osascript -e 'tell application "Google Chrome" to return title of active tab of front window' 2>/dev/null)
+            ;;
+        safari)
+            url=$(command osascript -e 'tell application "Safari" to return URL of front document' 2>/dev/null)
+            title=$(command osascript -e 'tell application "Safari" to return name of front document' 2>/dev/null)
+            ;;
+    esac
+    if [ -z "$url" ]; then
+        _error "could not read the active tab from $(_browser_app "$key") — is it running and automation allowed?"
+        return 1
+    fi
+    printf '%s\n%s\n' "$url" "$title"
+}
+
+# ── fzf / ui ─────────────────────────────────────────────────────────────
+_fzf() {
+    command fzf --ansi --layout=reverse --height=90% --border=sharp --info=inline \
+        --pointer='▌' --marker='■' \
+        --bind=esc:abort \
+        --prompt='MEMORIA// ' \
+        --color='fg:#9fb2c8,bg+:#101828,fg+:#ffb000,hl:#00ff9c,hl+:#00ff9c,prompt:#ff2e88,pointer:#ff2e88,marker:#ffb000,border:#00b3f0,header:#00ff9c,info:#5f6a8f,spinner:#ffb000,query:#ffb000' \
+        "$@"
+}
+
+_item_picker() { _fzf --exact --delimiter='\t' --with-nth=2.. "$@"; }
+
+# stdin: id<TAB>...6 raw fields → stdout: id<TAB>colored-display
+_format_item_rows() {
+    local line id title url tag folder date display
+    while IFS= read -r line; do
+        IFS="$US" read -r id title url tag folder date <<EOF
+$line
+EOF
+        if [ -n "$title" ]; then
+            display="$CB_GREEN$title$OFF $C_DIM$url$OFF"
+        else
+            display="$CB_GREEN$url$OFF"
+        fi
+        [ -n "$tag" ]    && display="$display $C_AMBER#$tag$OFF"
+        [ -n "$folder" ] && display="$display $C_BLUE[$folder]$OFF"
+        display="$display $C_DIM$date$OFF"
+        printf '%s\t%s\n' "$id" "$display"
+    done
+}
+
+# ── commands ─────────────────────────────────────────────────────────────
+_require_deps() {
+    if ! command -v sqlite3 >/dev/null 2>&1; then
+        _error 'sqlite3 not found in PATH — memoria needs it to store the grid'
+        return 1
+    fi
+    if ! command -v fzf >/dev/null 2>&1; then
+        _error 'fzf not found — install it with: brew install fzf'
+        return 1
+    fi
+    return 0
+}
+
+cmd_add() {
+    local url='' title='' desc='' tag='' folder='' yes=''
+    local has_title='' has_tag='' has_folder=''
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -t|--title)  title=$2; has_title=1; shift 2 ;;
+            -d|--desc)   desc=$2; shift 2 ;;
+            -g|--tag)    tag=$2; has_tag=1; shift 2 ;;
+            -f|--folder) folder=$2; has_folder=1; shift 2 ;;
+            -y|--yes)    yes=1; shift ;;
+            --) shift; break ;;
+            -*) _error "unknown option '$1'"; return 1 ;;
+            *) [ -z "$url" ] && url=$1; shift ;;
+        esac
+    done
+    [ -z "$url" ] && [ $# -gt 0 ] && url=$1
+    if [ -z "$url" ]; then
+        _error 'usage: m add <url> [-t title] [-d desc] [-g tag] [-f folder] [-y]'
+        return 1
+    fi
+    if ! printf '%s' "$url" | grep -qE '^[a-zA-Z][a-zA-Z0-9+.-]*://'; then
+        url="https://$url"
+    fi
+    if [ -z "$yes" ] && [ "$(_url_active_count "$url")" -gt 0 ]; then
+        _info 'this link already lives in your memory deck:'
+        printf '   %s%s%s\n' "$C_DIM" "$url" "$OFF"
+        local answer
+        if ! read -r -p "$CB_MAGENTA add it anyway? [Y/n] ▶ $OFF" answer; then
+            _info 'aborted — nothing added to the grid'
+            return 0
+        fi
+        case "$(_lower "$(_trim "$answer")")" in
+            n|no) _info 'aborted — nothing added to the grid'; return 0 ;;
+        esac
+    fi
+    local folder_val=NULL folder_note=''
+    if [ -n "$has_folder" ]; then
+        folder_val=$(_folder_id_or_create "$folder")
+        folder_note=" → [$folder]"
+    fi
+    [ -n "$has_tag" ] && [ -n "$tag" ] && _tag_register "$tag"
+    _db_query "INSERT INTO items (url, title, description, tag, folder_id) VALUES ($(_sql_text "$url"), $(_sql_text "$title"), $(_sql_text "$desc"), $(_sql_text "$tag"), $folder_val);"
+    _ok "link stored in the grid :: $url$folder_note"
+}
+
+cmd_grab() {
+    local title='' desc='' tag='' folder=''
+    local has_title='' has_tag='' has_folder=''
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -t|--title)  title=$2; has_title=1; shift 2 ;;
+            -d|--desc)   desc=$2; shift 2 ;;
+            -g|--tag)    tag=$2; has_tag=1; shift 2 ;;
+            -f|--folder) folder=$2; has_folder=1; shift 2 ;;
+            --) shift; break ;;
+            -*) _error "unknown option '$1'"; return 1 ;;
+            *) shift ;;
+        esac
+    done
+    local tab url tab_title shown
+    tab=$(_active_tab) || return 1
+    url=$(printf '%s' "$tab" | sed -n '1p')
+    tab_title=$(printf '%s' "$tab" | sed -n '2p')
+    if [ "$(_url_active_count "$url")" -gt 0 ]; then
+        shown=$tab_title
+        [ -z "$shown" ] && shown=$url
+        _info "already in your memory deck :: $shown"
+        return 0
+    fi
+    [ -n "$has_title" ] && tab_title=$title
+    local folder_val=NULL folder_note=''
+    if [ -n "$has_folder" ]; then
+        folder_val=$(_folder_id_or_create "$folder")
+        folder_note=" → [$folder]"
+    fi
+    [ -n "$has_tag" ] && [ -n "$tag" ] && _tag_register "$tag"
+    _db_query "INSERT INTO items (url, title, description, tag, folder_id) VALUES ($(_sql_text "$url"), $(_sql_text "$tab_title"), $(_sql_text "$desc"), $(_sql_text "$tag"), $folder_val);"
+    shown=$tab_title
+    [ -z "$shown" ] && shown=$url
+    _ok "grabbed from the grid :: $shown$folder_note"
+}
+
+cmd_dupe() {
+    local action=${1:-scan}
+    case "$action" in
+        scan) _dupe_scan ;;
+        *) _error "unknown action '$action' (scan)"; return 1 ;;
+    esac
+}
+
+_dupe_scan() {
+    local rows groups out st key sel id purged
+    while true; do
+        rows=$(_db_query "$(_dupes_select)" | _format_item_rows)
+        if [ -z "$rows" ]; then
+            _ok 'no duplicates detected — the grid is clean'
+            return 0
+        fi
+        groups=$(_db_query "SELECT COUNT(*) FROM (SELECT url FROM items WHERE archived_at IS NULL GROUP BY url HAVING COUNT(*) > 1);")
+        out=$(printf '%s\n' "$rows" | _item_picker \
+            --expect=enter,ctrl-a,ctrl-x \
+            --header=" ⟨$groups duplicate groups⟩ ENTER open · ^A archive one · ^X purge all dupes · ESC quit " \
+            --prompt='DUPES// ')
+        st=$?
+        [ $st -ge 2 ] && return 0
+        key=$(printf '%s' "$out" | sed -n '1p')
+        sel=$(printf '%s' "$out" | sed -n '2p')
+        if [ "$key" = ctrl-x ]; then
+            purged=$(_db_query "UPDATE items SET archived_at = datetime('now', 'localtime') WHERE archived_at IS NULL AND url IN (SELECT url FROM items WHERE archived_at IS NULL GROUP BY url HAVING COUNT(*) > 1) AND id NOT IN (SELECT MIN(id) FROM items WHERE archived_at IS NULL GROUP BY url); SELECT changes();")
+            _ok "purged $purged duplicate(s) — kept the original of each"
+            continue
+        fi
+        [ -z "$sel" ] && continue
+        id=$(printf '%s' "$sel" | cut -f1)
+        case "$key" in
+            enter) _open_item "$id" ;;
+            ctrl-a)
+                _db_query "UPDATE items SET archived_at = datetime('now', 'localtime') WHERE id = $id;"
+                _ok "item $id flatlined (archived)"
+                ;;
+        esac
+    done
+}
+
+cmd_tag() {
+    local action=${1:-list}
+    case "$action" in
+        list|ls) _tag_list_cmd ;;
+        search|find) _tag_search_cmd "$2" ;;
+        filter) _tag_filter_cmd "$2" ;;
+        new|create) _tag_new_cmd "$2" ;;
+        rename|mv) _tag_rename_cmd "$2" "$3" ;;
+        archive|rm) _tag_archive_cmd "$2" ;;
+        *) _error "unknown action '$action' (list | search | filter | new | rename | archive)"; return 1 ;;
+    esac
+}
+
+_tag_list_cmd() {
+    local rows; rows=$(_tags_list)
+    if [ -z "$rows" ]; then
+        _info "no tags yet — add one with 'm tag new <name>' or tag a link with -g"
+        return 0
+    fi
+    _header 'tags'
+    local name count
+    while IFS="$US" read -r name count; do
+        _print_tag_line "$name" "$count"
+    done <<EOF
+$rows
+EOF
+}
+
+_tag_search_cmd() {
+    local q=$1 rows
+    if [ -z "$q" ]; then
+        rows=$(_tags_list)
+        _header 'tags'
+    else
+        rows=$(_tags_search "$q")
+        _header "tags matching '$q'"
+    fi
+    if [ -z "$rows" ]; then
+        _info "no tags match '$q'"
+        return 0
+    fi
+    local name count
+    while IFS="$US" read -r name count; do
+        _print_tag_line "$name" "$count"
+    done <<EOF
+$rows
+EOF
+}
+
+_pick_tag() {
+    local rows; rows=$(_tags_list)
+    if [ -z "$rows" ]; then
+        _info "no tags yet — add one with 'm tag new <name>'" >&2
+        return 1
+    fi
+    local display='' name count line sel
+    while IFS="$US" read -r name count; do
+        line=$(printf '%s\t%s#%s%s %s(%s items)%s' "$name" "$CB_AMBER" "$name" "$OFF" "$C_DIM" "$count" "$OFF")
+        display="$display$line
+"
+    done <<EOF
+$rows
+EOF
+    sel=$(printf '%s' "$display" | _fzf --delimiter='\t' --with-nth=2.. --query="$1" --prompt='TAG// ' --header=' pick a tag · ENTER select · ESC cancel ')
+    [ -z "$sel" ] && return 1
+    printf '%s' "$sel" | cut -f1
+}
+
+_browse_tag() {
+    local tag=$1 rows sel id
+    rows=$(_db_query "$(_items_by_tag_select "$tag")" | _format_item_rows)
+    if [ -z "$rows" ]; then
+        _info "no items tagged '#$tag'"
+        return 0
+    fi
+    sel=$(printf '%s\n' "$rows" | _item_picker --header=" #$tag · ENTER open · ESC cancel " --prompt="#$tag// ")
+    [ -z "$sel" ] && return 0
+    id=$(printf '%s' "$sel" | sed -n '1p' | cut -f1)
+    _open_item "$id"
+}
+
+_tag_filter_cmd() {
+    local tag=$1
+    if [ -z "$tag" ]; then
+        tag=$(_pick_tag) || return 0
+    fi
+    [ -z "$tag" ] && return 0
+    _browse_tag "$tag"
+}
+
+_tag_new_cmd() {
+    local name; name=$(_trim "$1")
+    if [ -z "$name" ]; then
+        _error 'usage: m tag new <name>'
+        return 1
+    fi
+    if [ -n "$(_tag_active_id "$name")" ]; then
+        _error "tag '#$name' already exists"
+        return 1
+    fi
+    _tag_register "$name"
+    _ok "tag '#$name' minted"
+}
+
+_tag_rename_cmd() {
+    local old new; old=$(_trim "$1"); new=$(_trim "$2")
+    if [ -z "$old" ] || [ -z "$new" ]; then
+        _error 'usage: m tag rename <old> <new>'
+        return 1
+    fi
+    if [ "$old" = "$new" ]; then
+        _error 'old and new tag names are identical'
+        return 1
+    fi
+    local oe ne old_id
+    oe=$(_sql_escape "$old")
+    old_id=$(_db_query "SELECT id FROM tags WHERE name = '$oe';")
+    if [ -z "$old_id" ]; then
+        _error "no tag named '#$old'"
+        return 1
+    fi
+    ne=$(_sql_escape "$new")
+    _tag_register "$new"
+    _db_query "UPDATE items SET tag = '$ne' WHERE tag = '$oe'; DELETE FROM tags WHERE name = '$oe';"
+    _ok "tag '#$old' renamed to '#$new'"
+}
+
+_tag_archive_cmd() {
+    local name; name=$(_trim "$1")
+    if [ -z "$name" ]; then
+        _error 'usage: m tag archive <name>'
+        return 1
+    fi
+    if [ -z "$(_tag_active_id "$name")" ]; then
+        _error "no active tag named '#$name'"
+        return 1
+    fi
+    local e cleared
+    e=$(_sql_escape "$name")
+    cleared=$(_db_query "UPDATE items SET tag = NULL WHERE tag = '$e'; SELECT changes();")
+    _db_query "UPDATE tags SET archived_at = datetime('now', 'localtime') WHERE name = '$e';"
+    _ok "tag '#$name' archived — cleared from $cleared item(s), memories kept"
+}
+
+cmd_find() {
+    local rows sel id
+    rows=$(_db_query "$(_items_select recent)" | _format_item_rows)
+    if [ -z "$rows" ]; then
+        _info "the grid is empty — 'm add <url>' to begin"
+        return 0
+    fi
+    sel=$(printf '%s\n' "$rows" | _item_picker --query="$*" --header=' ENTER open in browser · ESC cancel ')
+    [ -z "$sel" ] && return 0
+    id=$(printf '%s' "$sel" | sed -n '1p' | cut -f1)
+    _open_item "$id"
+}
+
+cmd_recent() {
+    local n=$1
+    case "$n" in
+        ''|*[!0-9]*) n=15 ;;
+    esac
+    local rows sel id
+    rows=$(_db_query "$(_items_select recent "$n")" | _format_item_rows)
+    if [ -z "$rows" ]; then
+        _info "no recent signals — 'm add <url>' to begin"
+        return 0
+    fi
+    sel=$(printf '%s\n' "$rows" | _item_picker --header=" $n most recently added · ENTER open · ESC cancel " --prompt='RECENT// ')
+    [ -z "$sel" ] && return 0
+    id=$(printf '%s' "$sel" | sed -n '1p' | cut -f1)
+    _open_item "$id"
+}
+
+cmd_dash() {
+    local order=recent rows ws out st key sel id
+    while true; do
+        rows=$(_db_query "$(_items_select "$order")" | _format_item_rows)
+        if [ -z "$rows" ]; then
+            _info "the grid is empty — 'm add <url>' to begin"
+            return 0
+        fi
+        ws=$(_current_workspace_name)
+        out=$(printf '%s\n' "$rows" | _item_picker \
+            --expect=enter,ctrl-t,ctrl-a,ctrl-f,ctrl-r \
+            --header=" ⟨$ws⟩ ENTER open · ^T tag · ^A archive · ^F folder · ^R sort:$order · ESC quit " \
+            --prompt='DASH// ')
+        st=$?
+        [ $st -ge 2 ] && return 0
+        key=$(printf '%s' "$out" | sed -n '1p')
+        sel=$(printf '%s' "$out" | sed -n '2p')
+        if [ "$key" = ctrl-r ]; then
+            if [ "$order" = recent ]; then order=alpha; else order=recent; fi
+            continue
+        fi
+        [ -z "$sel" ] && continue
+        id=$(printf '%s' "$sel" | cut -f1)
+        case "$key" in
+            enter) _open_item "$id" ;;
+            ctrl-t)
+                local newtag tv
+                read -r -p "$CB_MAGENTA tag (empty clears) ▶ $OFF" newtag || continue
+                tv=$(_sql_text "$newtag")
+                [ -n "$newtag" ] && _tag_register "$newtag"
+                _db_query "UPDATE items SET tag = $tv WHERE id = $id;"
+                ;;
+            ctrl-a)
+                _db_query "UPDATE items SET archived_at = datetime('now', 'localtime') WHERE id = $id;"
+                _ok "item $id flatlined (archived)"
+                ;;
+            ctrl-f)
+                local folders pick pst target fid
+                folders=$(_db_query "SELECT name FROM folders WHERE archived_at IS NULL ORDER BY lower(name);")
+                pick=$(printf '%s\n' "$folders" | _fzf --print-query --prompt='FOLDER// ' --header=' pick a folder or type a new name · ESC cancel ')
+                pst=$?
+                if [ $pst -le 1 ]; then
+                    target=$(printf '%s' "$pick" | tail -n1)
+                    if [ -n "$target" ]; then
+                        fid=$(_folder_id_or_create "$target")
+                        _db_query "UPDATE items SET folder_id = $fid WHERE id = $id;"
+                    fi
+                fi
+                ;;
+        esac
+    done
+}
+
+cmd_list() {
+    local archived=''
+    local rest=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -a|--archived) archived=1; shift ;;
+            *) rest[${#rest[@]}]=$1; shift ;;
+        esac
+    done
+    local what=${rest[0]:-items}
+    case "$what" in
+        folders) _list_folders ;;
+        workspaces) _list_workspaces ;;
+        items)
+            if [ -n "$archived" ]; then
+                _list_items --archived "${rest[@]:1}"
+            else
+                _list_items "${rest[@]:1}"
+            fi
+            ;;
+        *) _error "unknown list target '$what' (items | folders | workspaces)"; return 1 ;;
+    esac
+}
+
+_list_items() {
+    local archived='' rest=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -a|--archived) archived=1; shift ;;
+            *) rest[${#rest[@]}]=$1; shift ;;
+        esac
+    done
+    local folder=${rest[0]}
+    local where='i.archived_at IS NULL' label='memory items'
+    if [ -n "$archived" ]; then
+        where='i.archived_at IS NOT NULL'
+        label='archived items'
+    fi
+    if [ -n "$folder" ]; then
+        local fe; fe=$(_sql_escape "$folder")
+        where="$where AND f.name = '$fe'"
+        label="$label · [$folder]"
+    elif [ -z "$archived" ]; then
+        local ws; ws=$(_current_workspace_id)
+        where="$where AND (i.folder_id IS NULL OR (f.archived_at IS NULL AND f.id IN (SELECT folder_id FROM workspace_folders WHERE workspace_id = $ws)))"
+    fi
+    local rows; rows=$(_db_query "SELECT i.id, COALESCE(i.title, ''), i.url, COALESCE(i.tag, ''), COALESCE(f.name, ''), substr(i.created_at, 1, 10) FROM items i LEFT JOIN folders f ON f.id = i.folder_id WHERE $where ORDER BY i.created_at DESC, i.id DESC;")
+    if [ -z "$rows" ]; then
+        _info 'no signals on this frequency'
+        return 0
+    fi
+    _header "$label"
+    local id title url tag fname date
+    while IFS="$US" read -r id title url tag fname date; do
+        _print_item_line "$id" "$title" "$url" "$tag" "$fname" "$date"
+    done <<EOF
+$rows
+EOF
+}
+
+_list_folders() {
+    local rows; rows=$(_db_query "SELECT f.name, COALESCE(GROUP_CONCAT(w.name, ', '), ''), (SELECT COUNT(*) FROM items i WHERE i.folder_id = f.id AND i.archived_at IS NULL) FROM folders f LEFT JOIN workspace_folders wf ON wf.folder_id = f.id LEFT JOIN workspaces w ON w.id = wf.workspace_id WHERE f.archived_at IS NULL GROUP BY f.id ORDER BY lower(f.name);")
+    if [ -z "$rows" ]; then
+        _info "no folders yet — 'm folder new <name>' to create one"
+        return 0
+    fi
+    _header 'memory folders'
+    local name wslist count
+    while IFS="$US" read -r name wslist count; do
+        printf ' %s▸ %s%s' "$CB_BLUE" "$name" "$OFF"
+        printf ' %s(%s items)%s' "$C_DIM" "$count" "$OFF"
+        if [ -n "$wslist" ]; then
+            printf '%s — part of %s' "$C_DIM" "$OFF"
+            printf '%s%s%s\n' "$C_MAGENTA" "$wslist" "$OFF"
+        else
+            printf '\n'
+        fi
+    done <<EOF
+$rows
+EOF
+}
+
+_list_workspaces() {
+    local current; current=$(_current_workspace_name)
+    local rows; rows=$(_db_query "SELECT w.name, (SELECT COUNT(*) FROM workspace_folders wf WHERE wf.workspace_id = w.id) FROM workspaces w ORDER BY lower(w.name);")
+    _header 'workspaces'
+    local name count
+    while IFS="$US" read -r name count; do
+        if [ "$name" = "$current" ]; then
+            printf ' %s◆ %s%s' "$CB_MAGENTA" "$name" "$OFF"
+        else
+            printf ' %s◇ %s%s' "$C_BLUE" "$name" "$OFF"
+        fi
+        printf ' %s(%s folders)%s\n' "$C_DIM" "$count" "$OFF"
+    done <<EOF
+$rows
+EOF
+}
+
+cmd_folder() {
+    local action=$1 name=$2
+    case "$action" in
+        new)
+            if [ -z "$name" ]; then
+                _error 'usage: m folder new <name> [workspace]'
+                return 1
+            fi
+            local ws_id=''
+            if [ -n "$3" ]; then
+                ws_id=$(_workspace_id_by_name "$3")
+                if [ -z "$ws_id" ]; then
+                    _error "no workspace named '$3'"
+                    return 1
+                fi
+            fi
+            if [ -n "$(_folder_id_by_name "$name")" ]; then
+                _error "folder '$name' already exists"
+                return 1
+            fi
+            _folder_id_or_create "$name" "$ws_id" >/dev/null
+            _ok "folder '$name' materialized"
+            ;;
+        share|unshare)
+            local ws_name=$3 fid wid
+            if [ -z "$name" ] || [ -z "$ws_name" ]; then
+                _error "usage: m folder $action <folder> <workspace>"
+                return 1
+            fi
+            fid=$(_folder_id_by_name "$name")
+            if [ -z "$fid" ]; then
+                _error "no folder named '$name'"
+                return 1
+            fi
+            wid=$(_workspace_id_by_name "$ws_name")
+            if [ -z "$wid" ]; then
+                _error "no workspace named '$ws_name'"
+                return 1
+            fi
+            if [ "$action" = share ]; then
+                _db_query "INSERT OR IGNORE INTO workspace_folders (workspace_id, folder_id) VALUES ($wid, $fid);"
+                _ok "folder '$name' shared into '$ws_name'"
+            else
+                _db_query "DELETE FROM workspace_folders WHERE workspace_id = $wid AND folder_id = $fid;"
+                _ok "folder '$name' unlinked from '$ws_name'"
+            fi
+            ;;
+        archive)
+            if [ -z "$name" ]; then
+                _error 'usage: m folder archive <name>'
+                return 1
+            fi
+            local fe changed
+            fe=$(_sql_escape "$name")
+            changed=$(_db_query "UPDATE folders SET archived_at = datetime('now', 'localtime') WHERE name = '$fe' AND archived_at IS NULL; SELECT changes();")
+            if [ "$changed" = 0 ]; then
+                _error "no active folder named '$name'"
+                return 1
+            fi
+            _ok "folder '$name' flatlined (archived)"
+            ;;
+        restore)
+            if [ -z "$name" ]; then
+                _error 'usage: m folder restore <name>'
+                return 1
+            fi
+            local fe changed
+            fe=$(_sql_escape "$name")
+            changed=$(_db_query "UPDATE folders SET archived_at = NULL WHERE name = '$fe' AND archived_at IS NOT NULL; SELECT changes();")
+            if [ "$changed" = 0 ]; then
+                _error "no archived folder named '$name'"
+                return 1
+            fi
+            _ok "folder '$name' resurrected"
+            ;;
+        list|'') _list_folders ;;
+        *) _error "unknown action '$action' (new | share | unshare | archive | restore | list)"; return 1 ;;
+    esac
+}
+
+cmd_workspace() {
+    local action=$1 name=$2
+    case "$action" in
+        new)
+            if [ -z "$name" ]; then
+                _error 'usage: m workspace new <name>'
+                return 1
+            fi
+            if [ -n "$(_workspace_id_by_name "$name")" ]; then
+                _error "workspace '$name' already exists"
+                return 1
+            fi
+            _db_query "INSERT INTO workspaces (name) VALUES ('$(_sql_escape "$name")');"
+            _ok "workspace '$name' online"
+            ;;
+        use)
+            if [ -z "$name" ]; then
+                _error 'usage: m workspace use <name>'
+                return 1
+            fi
+            if [ -z "$(_workspace_id_by_name "$name")" ]; then
+                _error "no workspace named '$name'"
+                return 1
+            fi
+            _config_set current_workspace "$name"
+            _ok "jacked into workspace '$name'"
+            ;;
+        list|'') _list_workspaces ;;
+        *) _error "unknown action '$action' (new | use | list)"; return 1 ;;
+    esac
+}
+
+cmd_archive() {
+    case "$1" in
+        ''|*[!0-9]*) _error 'usage: m archive <item-id>'; return 1 ;;
+    esac
+    local changed; changed=$(_db_query "UPDATE items SET archived_at = datetime('now', 'localtime') WHERE id = $1 AND archived_at IS NULL; SELECT changes();")
+    if [ "$changed" = 0 ]; then
+        _error "no active item with id $1"
+        return 1
+    fi
+    _ok "item $1 flatlined (archived)"
+}
+
+cmd_restore() {
+    case "$1" in
+        ''|*[!0-9]*) _error 'usage: m restore <item-id>'; return 1 ;;
+    esac
+    local changed; changed=$(_db_query "UPDATE items SET archived_at = NULL WHERE id = $1 AND archived_at IS NOT NULL; SELECT changes();")
+    if [ "$changed" = 0 ]; then
+        _error "no archived item with id $1"
+        return 1
+    fi
+    _ok "item $1 resurrected"
+}
+
+cmd_browser() {
+    local active; active=$(_config_get browser)
+    if [ $# -eq 0 ]; then
+        _header 'browser uplinks'
+        local key mark c st
+        for key in arc chrome firefox safari; do
+            mark='◇'; c=$C_DIM; st=offline
+            if _browser_installed "$key"; then
+                c=$C_GREEN; st=installed
+            fi
+            if [ "$key" = "$active" ]; then
+                mark='◆'; c=$C_MAGENTA; st=active
+            fi
+            printf '%s  %s %-9s %s%s\n' "$c" "$mark" "$key" "$st" "$OFF"
+        done
+        [ -z "$active" ] && _info "no browser set — using system default ('m browser arc' to set one)"
+        return 0
+    fi
+    local key app
+    key=$(_lower "$1")
+    app=$(_browser_app "$key")
+    if [ -z "$app" ]; then
+        _error "unknown browser '$1' (arc | chrome | firefox | safari)"
+        return 1
+    fi
+    if ! _browser_installed "$key"; then
+        _error "$app is not installed on this rig"
+        return 1
+    fi
+    _config_set browser "$key"
+    _ok "uplink routed through $app"
+}
+
+cmd_help() {
+    _banner
+    _help_line 'm add <url> [-t title] [-d desc] [-g tag] [-f folder]' 'store a link'
+    _help_line 'm grab [-t title] [-d desc] [-g tag] [-f folder]' 'capture the active browser tab'
+    _help_line 'm dupe scan' 'find duplicate links and purge them'
+    _help_line 'm tag list|search|filter|new|rename|archive [args]' 'manage and browse tags'
+    _help_line 'm find [query]' 'fuzzy search, ENTER opens in browser'
+    _help_line 'm recent [n]' 'recently added links'
+    _help_line 'm dash' 'interactive dashboard (tag / archive / move)'
+    _help_line 'm list [items|folders|workspaces] [--archived]' 'browse the archive'
+    _help_line 'm folder new|share|unshare|archive|restore <name> [ws]' 'manage folders'
+    _help_line 'm workspace new|use|list [name]' 'manage workspaces'
+    _help_line 'm archive <id> · m restore <id>' 'soft delete / undelete an item'
+    _help_line 'm browser [arc|chrome|firefox|safari]' 'route links through a browser'
+    printf '\n'
+    printf '  %sdb: %s%s\n\n' "$C_DIM" "$MEMORIA_DB" "$OFF"
+}
+
+# ── dispatch ─────────────────────────────────────────────────────────────
+main() {
+    _require_deps || return 1
+    _db_ensure || return 1
+    local cmd=$1
+    [ $# -gt 0 ] && shift
+    case "$cmd" in
+        add|a) cmd_add "$@" ;;
+        grab|g) cmd_grab "$@" ;;
+        dupe|dupes|dup) cmd_dupe "$@" ;;
+        tag|tags) cmd_tag "$@" ;;
+        find|f) cmd_find "$@" ;;
+        recent|r) cmd_recent "$@" ;;
+        dash|d) cmd_dash ;;
+        list|ls) cmd_list "$@" ;;
+        folder) cmd_folder "$@" ;;
+        workspace|ws) cmd_workspace "$@" ;;
+        archive) cmd_archive "$@" ;;
+        restore) cmd_restore "$@" ;;
+        browser) cmd_browser "$@" ;;
+        help|-h|--help|'') cmd_help ;;
+        *) _error "unknown command '$cmd'"; cmd_help; return 1 ;;
+    esac
+}
+
+main "$@"

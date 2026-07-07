@@ -8,24 +8,20 @@
 # @raycast.argument1 { "type": "text", "placeholder": "folder", "optional": true }
 # @raycast.argument2 { "type": "text", "placeholder": "tag", "optional": true }
 
-FISH="$(command -v fish)"
-if [ -z "$FISH" ]; then
-    for p in /opt/homebrew/bin/fish /usr/local/bin/fish; do
-        if [ -x "$p" ]; then
-            FISH="$p"
-            break
-        fi
-    done
+# Calls the shell-agnostic `m` executable directly — no fish required.
+DIR=$(cd "$(dirname "$0")" && pwd)
+M="$DIR/../bin/m"
+if [ ! -x "$M" ]; then
+    M=$(command -v m 2>/dev/null)
 fi
-if [ -z "$FISH" ]; then
-    echo "fish not found"
+if [ -z "$M" ] || [ ! -x "$M" ]; then
+    echo "memoria 'm' executable not found (expected at $DIR/../bin/m or on PATH)"
     exit 1
 fi
 
-"$FISH" -c '
-set -l args
-test -n "$argv[1]"; and set -a args -f $argv[1]
-test -n "$argv[2]"; and set -a args -g $argv[2]
-m grab $args
-' "$1" "$2" 2>&1 | sed -E $'s/\x1b\\[[0-9;]*m|\x1b\\(B//g'
+args=()
+[ -n "$1" ] && args+=(-f "$1")
+[ -n "$2" ] && args+=(-g "$2")
+
+"$M" grab "${args[@]}" 2>&1 | sed -E $'s/\x1b\\[[0-9;]*m|\x1b\\(B//g'
 exit "${PIPESTATUS[0]}"
