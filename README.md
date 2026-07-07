@@ -18,10 +18,22 @@ disk.
 
 ## Install
 
+### Homebrew (recommended)
+
+```sh
+brew tap rdennler/memoria https://github.com/rdennler/memoria
+brew install rdennler/memoria/memoria
+```
+
+This installs the `m` executable plus completions for bash, zsh, and fish, and pulls in `fzf`. It works from any
+shell. To upgrade later: `brew upgrade memoria`.
+
+### Manual
+
 Clone the repo anywhere:
 
 ```sh
-git clone https://github.com/YOURNAME/memoria ~/.config/fish/memoria
+git clone https://github.com/rdennler/memoria ~/.config/fish/memoria
 ```
 
 There are two ways to get the `m` command. They share the same SQLite database, so you can mix them freely.
@@ -220,6 +232,7 @@ outside interaction is AppleScript asking your browser for the active tab's URL 
 
 ```
 memoria/
+├── Formula/memoria.rb  Homebrew formula (self-tap)
 ├── bin/m               standalone bash executable (zsh/bash — the whole engine in one file)
 ├── m.fish              fish dispatcher and subcommands
 ├── lib/
@@ -235,5 +248,6 @@ memoria/
 ├── extras/
 │   └── memoria-grab.sh    Raycast script command for hotkey grabbing
 ├── assets/banner.png   banner 
+├── LICENSE             MIT
 └── README.md
 ```
